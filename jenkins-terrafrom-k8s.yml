@@ -1,0 +1,183 @@
+// Jenkinsfile — Terraform + Kubernetes (AWS EKS example)
+pipeline {
+  agent any
+
+  options {
+    timestamps()
+    ansiColor('xterm')
+    disableConcurrentBuilds()
+    buildDiscarder(logRotator(numToKeepStr: '25'))
+  }
+
+  parameters {
+    choice(name: 'ENV', choices: ['dev', 'qa', 'prod'], description: 'Target environment')
+    choice(name: 'TF_ACTION', choices: ['plan', 'apply'], description: 'Terraform action')
+    string(name: 'SERVICE_NAME', defaultValue: 'billing-service', description: 'K8s service/deployment name')
+    string(name: 'IMAGE_TAG', defaultValue: '', description: 'Optional: override image tag; default = Git SHA')
+    booleanParam(name: 'USE_HELM', defaultValue: true, description: 'Use Helm instead of kubectl set image')
+  }
+
+  environment {
+    // Docker image coordinates (ECR repo in this example)
+    AWS_REGION    = 'ap-south-1'
+    AWS_ACCOUNT   = '123456789012'
+    ECR_REPO      = 'retail/billing-service'
+    // Image tag fallback to git short SHA
+    GIT_SHA       = "${env.GIT_COMMIT?.take(7)}"
+    FINAL_TAG     = "${params.IMAGE_TAG ?: (env.GIT_COMMIT ? env.GIT_COMMIT.take(7) : env.BUILD_NUMBER)}"
+  }
+
+  tools {
+    // Pre-configured in Jenkins Global Tools
+    jdk 'Java17'
+    maven 'Maven3'
+    // If you manage Terraform via tool installer:
+    terraform 'Terraform_1.6'
+  }
+
+  stages {
+
+    stage('Checkout') {
+      steps {
+        checkout([$class: 'GitSCM',
+          branches: [[name: '*/' + (env.BRANCH_NAME ?: 'develop')]],
+          userRemoteConfigs: [[url: 'https://github.com/your-org/retail-app.git']]
+        ])
+      }
+    }
+
+    stage('Set Versions & Print Context') {
+      steps {
+        sh '''
+          echo "ENV=${ENV}"
+          echo "TF_ACTION=${TF_ACTION}"
+          echo "SERVICE_NAME=${SERVICE_NAME}"
+          echo "FINAL_TAG=${FINAL_TAG}"
+          terraform -version || true
+          kubectl version --client || true
+          helm version || true
+          aws --version || true
+        '''
+      }
+    }
+
+    stage('Terraform Init/Validate/Plan') {
+      environment {
+        TF_IN_AUTOMATION = 'true'
+        TF_INPUT = 'false'
+      }
+      steps {
+        dir('infra/terraform') {
+          withCredentials([
+            // Store AWS creds in Jenkins as "aws-jenkins" (Access Key + Secret)
+            [$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'aws-jenkins']
+          ]) {
+            sh """
+              terraform init \
+                -backend-config=\"key=${params.ENV}/network.tfstate\" \
+                -backend-config=\"region=${AWS_REGION}\"
+              terraform fmt -check
+              terraform validate
+              terraform plan \
+                -var=\"env=${params.ENV}\" \
+                -out=tfplan-${params.ENV}.bin
+            """
+            archiveArtifacts artifacts: "infra/terraform/tfplan-${params.ENV}.bin", fingerprint: true
+          }
+        }
+      }
+    }
+
+    stage('Approval (non-dev)') {
+      when { allOf { expression { params.TF_ACTION == 'apply' }; not { expression { params.ENV == 'dev' } } } }
+      steps {
+        timeout(time: 15, unit: 'MINUTES') {
+          input message: "Apply Terraform to ${params.ENV}? (Manual approval)"
+        }
+      }
+    }
+
+    stage('Terraform Apply') {
+      when { expression { params.TF_ACTION == 'apply' } }
+      steps {
+        dir('infra/terraform') {
+          withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'aws-jenkins']]) {
+            sh """
+              terraform apply -auto-approve tfplan-${params.ENV}.bin
+            """
+          }
+        }
+      }
+    }
+
+    stage('Build App & Push Image') {
+      steps {
+        dir('services/billing-service') {
+          sh 'mvn -q -U -DskipTests clean package'
+          withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'aws-jenkins']]) {
+            sh """
+              aws ecr get-login-password --region ${AWS_REGION} \
+                | docker login --username AWS --password-stdin ${AWS_ACCOUNT}.dkr.ecr.${AWS_REGION}.amazonaws.com
+
+              docker build -t ${ECR_REPO}:${FINAL_TAG} .
+              docker tag ${ECR_REPO}:${FINAL_TAG} ${AWS_ACCOUNT}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPO}:${FINAL_TAG}
+              docker push ${AWS_ACCOUNT}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPO}:${FINAL_TAG}
+            """
+          }
+        }
+      }
+    }
+
+    stage('Deploy to Kubernetes') {
+      steps {
+        // Kubeconfig stored as a Jenkins Secret File credential (kubeconfig-eks-qa/prod), or use one per env
+        withCredentials([file(credentialsId: "kubeconfig-eks-${params.ENV}", variable: 'KUBECONFIG')]) {
+          script {
+            if (params.USE_HELM) {
+              sh """
+                helm upgrade --install ${params.SERVICE_NAME} k8s/helm/${params.SERVICE_NAME} \
+                  --namespace ${params.ENV} --create-namespace \
+                  --set image.repository=${AWS_ACCOUNT}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPO} \
+                  --set image.tag=${FINAL_TAG}
+              """
+            } else {
+              sh """
+                kubectl -n ${params.ENV} set image deployment/${params.SERVICE_NAME} \
+                  ${params.SERVICE_NAME}=${AWS_ACCOUNT}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPO}:${FINAL_TAG}
+              """
+            }
+          }
+        }
+      }
+    }
+
+    stage('Smoke Check') {
+      steps {
+        withCredentials([file(credentialsId: "kubeconfig-eks-${params.ENV}", variable: 'KUBECONFIG')]) {
+          sh """
+            # Wait for rollout
+            kubectl -n ${params.ENV} rollout status deploy/${params.SERVICE_NAME} --timeout=180s
+
+            # Basic health probe (adjust path/port)
+            SERVICE_IP=$(kubectl -n ${params.ENV} get svc ${params.SERVICE_NAME} -o jsonpath='{.status.loadBalancer.ingress[0].hostname}{.status.loadBalancer.ingress[0].ip}')
+            echo "Service endpoint: $SERVICE_IP"
+            # If you have an Ingress, hit the host instead; here we just curl the ClusterIP/LB if available:
+            curl -sSf http://$SERVICE_IP/health || (echo "Smoke check failed" && exit 1)
+          """
+        }
+      }
+    }
+  }
+
+  post {
+    always {
+      archiveArtifacts artifacts: '**/target/*.jar, infra/terraform/*.tf, k8s/**/*', allowEmptyArchive: true
+    }
+    success {
+      echo "✅ Deployed ${params.SERVICE_NAME}:${FINAL_TAG} to ${params.ENV}"
+    }
+    failure {
+      echo "❌ Pipeline failed"
+    }
+  }
+}

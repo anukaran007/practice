@@ -1,0 +1,68 @@
+#!/bin/bash
+
+SOURCE="/home/user/data"
+DEST="/home/user/backup"
+DATE=$(date +%Y-%m-%d)
+
+mkdir -p "$DEST"
+tar -czf "$DEST/backup-$DATE.tar.gz" "$SOURCE"
+
+echo "Backup completed: $DEST/backup-$DATE.tar.gz"
+
+
+
+#!/bin/bash
+
+sudo apt update -y
+sudo apt upgrade -y
+sudo apt autoremove -y
+
+echo "System updated successfully."
+
+
+
+#!/bin/bash
+
+LOG_DIR="/var/log"
+DAYS=7
+
+find "$LOG_DIR" -type f -mtime +$DAYS -exec rm -f {} \;
+
+echo "Old logs older than $DAYS days deleted."
+
+
+
+
+#!/bin/bash
+
+# === Configuration ===
+BACKUP_DIR="/backups"
+DATE=$(date +%F)
+DB_NAME="retail_db"
+DB_USER="admin"
+DB_PASS="securepassword"
+FILES_TO_BACKUP="/var/www/html /etc/nginx"
+REMOTE_SERVER="backup@192.168.100.50:/org_backups"
+
+mkdir -p "$BACKUP_DIR/$DATE"
+
+# === Step 1: Backup Database ===
+mysqldump -u $DB_USER -p$DB_PASS $DB_NAME > "$BACKUP_DIR/$DATE/${DB_NAME}_$DATE.sql"
+
+# === Step 2: Backup Files ===
+tar -czf "$BACKUP_DIR/$DATE/files_$DATE.tar.gz" $FILES_TO_BACKUP
+
+# === Step 3: Sync to Remote Backup Server ===
+rsync -avz "$BACKUP_DIR/$DATE" "$REMOTE_SERVER"
+
+# === Step 4: Cleanup Old Backups (Keep 7 days) ===
+find "$BACKUP_DIR" -type d -mtime +7 -exec rm -rf {} \;
+
+echo "✅ Backup completed for $DATE and synced to remote server."
+
+
+
+
+#cornjob command
+
+0 2 * * * /opt/scripts/daily_backup.sh >> /var/log/backup.log 2>&1

@@ -1,0 +1,62 @@
+pipeline {
+    agent any
+
+    stages {
+        stage('Checkout Code') {
+            steps {
+                git branch: 'feature/cart-coupon', url: 'https://github.com/org/retail-app.git'
+            }
+        }
+
+        stage('Unit Tests') {
+            steps {
+                sh 'pytest tests/unit/'      // Python example
+                // or sh 'mvn test'          // Java example
+            }
+        }
+
+        stage('Integration Tests') {
+            steps {
+                sh 'pytest tests/integration/'
+            }
+        }
+
+        stage('Build & Package') {
+            steps {
+                sh 'docker build -t retail-app:${BUILD_NUMBER} .'
+                sh 'docker push myregistry/retail-app:${BUILD_NUMBER}'
+            }
+        }
+
+        stage('Deploy to QA') {
+            steps {
+                sh 'kubectl apply -f k8s/qa-deployment.yaml'
+            }
+        }
+
+        stage('Smoke Tests') {
+            steps {
+                sh 'pytest tests/smoke/'
+            }
+        }
+
+        stage('Sanity Tests') {
+            steps {
+                sh 'pytest tests/sanity/'
+            }
+        }
+
+        stage('Merge to Develop') {
+            when {
+                branch 'feature/cart-coupon'
+            }
+            steps {
+                sh '''
+                  git checkout develop
+                  git merge feature/cart-coupon
+                  git push origin develop
+                '''
+            }
+        }
+    }
+}

@@ -1,0 +1,13 @@
+---
+service:
+ name: nginx
+selector:
+ name: nignx-pod
+ values: 4
+tolerations:
+ enabled: true
+ key: "example-key"
+ values: "1.20"
+image:
+ repository: url//http.github.com
+ tag: 12.05
